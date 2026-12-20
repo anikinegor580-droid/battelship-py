@@ -1,33 +1,131 @@
-"""Student bot template.
-
-A bot has two jobs: place its fleet and choose a shot. Override place_ships
-and choose_shot. Everything else (name, rng, last_shot, last_result) comes
-from Bot.
-"""
-
-# Map — тип игрового поля; Point — одна клетка.
 from ..map import Map, Point
-# Bot — базовый класс; PlayerView — представление на один ход.
-from ..player import Bot, PlayerView
-# Общая функция возвращает корректный случайный флот.
+from ..player import Bot, CellState, PlayerView
 from ..ship import random_placement
 
 
-# Атрибуты name, rng, last_shot, last_result и метод take_turn наследуются от Bot.
 class MyBot(Bot):
-    """Your bot: edit the two methods below."""
+    """Умный бот с тепловой картой вероятностей, умным добиванием и исключением ореолов."""
 
-    # Задача фазы инициализации: вернуть флот.
     def place_ships(self, board: Map) -> list[list[Point]]:
-        """Return your fleet. random_placement is a valid starting point."""
-        # Вызов общей функции.
+        # Используем стандартную корректную случайную расстановку,
+        # чтобы не давать предсказуемых паттернов противнику.
         return random_placement(board, self.rng)
 
-    # Задача фазы поиска: вернуть один выстрел.
     def choose_shot(self, view: PlayerView) -> Point:
-        """Return the next point to fire at.
+        # 1. Находим все клетки, куда стрелять бессмысленно:
+        # промахи, потопленные корабли и рамка (8 соседей) вокруг потопленных.
+        forbidden: set[Point] = set(view.points_of(CellState.MISS))
+        sunk_points = view.points_of(CellState.SUNK)
+        forbidden.update(sunk_points)
 
-        Hint: self.last_result is the result of your previous shot.
-        """
-        # Выбирается клетка, по которой ещё не было выстрелов.
-        return self.rng.choice(view.unknown_points())
+        for sp in sunk_points:
+            for nb in view.board.neighbours(sp):
+                forbidden.add(nb)
+
+        # Доступные для выстрела клетки
+        available = [p for p in view.unknown_points() if p not in forbidden]
+        # На случай непредвиденной ситуации берём все неизвестные клетки
+        if not available:
+            available = view.unknown_points()
+
+        # 2. РЕЖИМ ДОБИВАНИЯ: если есть раненый, но ещё не потопленный корабль
+        hits = view.points_of(CellState.HIT)
+        if hits:
+            targets = self._get_target_candidates(view, hits, forbidden)
+            if targets:
+                # Если вариантов добивания несколько, выбираем самый вероятный по тепловой карте
+                heatmap = self._build_heatmap(view, forbidden, hits)
+                best_score = max(heatmap.get(t, 0) for t in targets)
+                best_targets = [t for t in targets if heatmap.get(t, 0) == best_score]
+                return self.rng.choice(best_targets)
+
+        # 3. РЕЖИМ ПОИСКА: стреляем в клетку с максимальной плотностью вероятности
+        heatmap = self._build_heatmap(view, forbidden, hits)
+        best_score = max(heatmap.get(p, 0) for p in available)
+        best_points = [p for p in available if heatmap.get(p, 0) == best_score]
+
+        return self.rng.choice(best_points)
+
+    def _get_target_candidates(
+        self, view: PlayerView, hits: list[Point], forbidden: set[Point]
+    ) -> list[Point]:
+        """Определяет приоритетные клетки для добивания раненого корабля."""
+        candidates: list[Point] = []
+
+        # Если попаданий больше одного, проверяем, выстроились ли они в линию
+        if len(hits) >= 2:
+            xs = {h.x for h in hits}
+            ys = {h.y for h in hits}
+
+            # Корабль расположен вертикально (одинаковый X)
+            if len(xs) == 1:
+                x = hits[0].x
+                min_y = min(h.y for h in hits)
+                max_y = max(h.y for h in hits)
+                for ny in (min_y - 1, max_y + 1):
+                    pt = view.board.point(x, ny)
+                    if pt is not None and view.state(pt) is CellState.UNKNOWN and pt not in forbidden:
+                        candidates.append(pt)
+                if candidates:
+                    return candidates
+
+            # Корабль расположен горизонтально (одинаковый Y)
+            if len(ys) == 1:
+                y = hits[0].y
+                min_x = min(h.x for h in hits)
+                max_x = max(h.x for h in hits)
+                for nx in (min_x - 1, max_x + 1):
+                    pt = view.board.point(nx, y)
+                    if pt is not None and view.state(pt) is CellState.UNKNOWN and pt not in forbidden:
+                        candidates.append(pt)
+                if candidates:
+                    return candidates
+
+        # Если попадание одно (или редкий случай двух разных раненых кораблей) — бьём крестом
+        for hit in hits:
+            for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                pt = view.board.point(hit.x + dx, hit.y + dy)
+                if (
+                    pt is not None
+                    and view.state(pt) is CellState.UNKNOWN
+                    and pt not in forbidden
+                    and pt not in candidates
+                ):
+                    candidates.append(pt)
+
+        return candidates
+
+    def _build_heatmap(
+        self, view: PlayerView, forbidden: set[Point], hits: list[Point]
+    ) -> dict[Point, int]:
+        """Строит карту весов: сколько раз каждый живой корабль может встать на клетку."""
+        weights: dict[Point, int] = {p: 0 for p in view.unknown_points()}
+        hits_set = set(hits)
+
+        for ship_len in view.remaining_ships:
+            # Перебираем все клетки поля как левый/верхний край корабля
+            for x in range(10):
+                for y in range(10):
+                    # Горизонтальное размещение
+                    if x + ship_len <= 10:
+                        cells = [view.board.point(x + i, y) for i in range(ship_len)]
+                        if all(c is not None and c not in forbidden for c in cells):
+                            # Если корабль накрывает уже известное попадание (HIT), даём ему огромный бонус
+                            overlap = sum(1 for c in cells if c in hits_set)
+                            bonus = 100 * overlap if overlap > 0 else 1
+                            for c in cells:
+                                if c not in hits_set:
+                                    weights[c] = weights.get(c, 0) + bonus
+
+                    # Вертикальное размещение (для 1-палубного не дублируем)
+                    if ship_len > 1 and y + ship_len <= 10:
+                        cells = [view.board.point(x, y + i) for i in range(ship_len)]
+                        if all(c is not None and c not in forbidden for c in cells):
+                            overlap = sum(1 for c in cells if c in hits_set)
+                            bonus = 100 * overlap if overlap > 0 else 1
+                            for c in cells:
+                                if c not in hits_set:
+                                    weights[c] = weights.get(c, 0) + bonus
+
+        return weights
+
